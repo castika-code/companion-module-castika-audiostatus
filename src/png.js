@@ -89,6 +89,9 @@ class Canvas {
 	}
 
 	outline(x, y, w, h, color, thickness = 1) {
+		// An empty rectangle has no outline. Without this the right edge is drawn one
+		// column to the left of x, outside the rectangle asked for.
+		if (w <= 0 || h <= 0) return
 		this.rect(x, y, w, thickness, color)
 		this.rect(x, y + h - thickness, w, thickness, color)
 		this.rect(x, y, thickness, h, color)

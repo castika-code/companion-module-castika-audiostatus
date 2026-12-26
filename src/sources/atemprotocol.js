@@ -6,6 +6,7 @@
  */
 
 const { createSocket } = require('node:dgram')
+const { isIP } = require('node:net')
 
 // The port the switcher listens on. It is not a setting.
 const DEVICE_PORT = 9910
@@ -84,13 +85,10 @@ const RESEND_AFTER_MS = 60
 const RESEND_LIMIT = 10
 
 // How often the level subscription is sent again while the levels are wanted.
-// Wide enough to cost nothing and short enough that a feed which has to be
-// renewed never stops for long.
 const RENEW_LEVELS_MS = 10000
 
 // How far ahead of the next expected packet a packet may be and still be held
-// while the gap fills. The switcher keeps resending, so this only has to cover
-// how deep it lets the gap get.
+// while the gap fills.
 const REORDER_LIMIT = 256
 
 // How many packets may arrive before an acknowledgement is due, and how long one
@@ -128,6 +126,7 @@ class AtemConnection {
 		// The session the switcher assigned. Every packet carries it, and the opening
 		// packet carries a made up one until the switcher answers with its own.
 		this.sessionId = 0
+		this.sessionOpen = false
 
 		this.nextPacketId = 1
 		this.lastReceivedId = 0
@@ -203,8 +202,14 @@ class AtemConnection {
 	}
 
 	connect(config) {
+		// Closed first, or connecting twice leaves a socket nobody holds a handle to,
+		// still bound to its port and still being answered.
+		this.close()
 		this.wanted = true
 		this.failed = false
+		// Cleared with it, or a restart that fails for the reason the last one did would
+		// report nothing at all and leave the connection saying it is still being made.
+		this.lastFailure = null
 		this.config = config
 		this.open()
 	}
@@ -212,6 +217,7 @@ class AtemConnection {
 	close() {
 		this.wanted = false
 		this.failed = false
+		this.lastFailure = null
 		this.clearReconnect()
 		this.clearHandshake()
 		this.clearWatchdog()
@@ -254,8 +260,16 @@ class AtemConnection {
 		this.held.clear()
 		this.lastHeardAt = Date.now()
 
-		socket.on('message', (packet) => {
+		socket.on('message', (packet, from) => {
 			if (socket !== this.socket) return
+			// The socket is not connected, so anything sent to the port arrives here. A
+			// stray packet of the right shape carries a session id, and taking it leaves
+			// the switcher ignoring everything sent afterward while the fault names it.
+			// Where the address was given as a name there is nothing to compare it with,
+			// and the port is the whole of the check.
+			if (from.port !== DEVICE_PORT) return
+			const host = this.config.atemHost || '127.0.0.1'
+			if (isIP(host) && from.address !== host) return
 			this.receive(packet)
 		})
 		socket.on('error', (error) => {
@@ -264,6 +278,9 @@ class AtemConnection {
 			// Another process may already hold the port this connection picked, which is
 			// not a fault of its own: the attempt is made again on any port at all.
 			if (port !== ANY_LOCAL_PORT && error.code === 'EADDRINUSE') {
+				// Remembered, or every reconnection opens a socket on the held port first and
+				// throws it away again.
+				this.localPort = ANY_LOCAL_PORT
 				this.openOn(ANY_LOCAL_PORT, host)
 				return
 			}
@@ -304,6 +321,7 @@ class AtemConnection {
 		this.socket = null
 		this.ready = false
 		this.answered = false
+		this.sessionOpen = false
 		this.toldLevels = null
 		this.inFlight = []
 		this.held.clear()
@@ -381,7 +399,10 @@ class AtemConnection {
 		// is the longer of the two, so a far end that never answers is named as such
 		// rather than as one that stopped.
 		if (!this.socket || !this.ready) return
-		if (Date.now() - this.lastHeardAt <= SILENCE_TIMEOUT_MS) return
+		// A system clock put back restarts the count rather than suspending it.
+		const now = Date.now()
+		if (now < this.lastHeardAt) this.lastHeardAt = now
+		if (now - this.lastHeardAt <= SILENCE_TIMEOUT_MS) return
 		const host = this.config.atemHost || '127.0.0.1'
 		this.dropSocket()
 		this.fail(`the switcher at ${host} stopped answering.`)
@@ -447,10 +468,16 @@ class AtemConnection {
 		const packetId = packet.readUInt16BE(AT_PACKET_ID)
 
 		if (flags & FLAG_NEW_SESSION) {
-			// The session is open. The state dump follows and nothing is usable until
-			// it closes.
-			this.lastReceivedId = packetId
-			this.held.clear()
+			// The switcher repeats this until it is acknowledged, so a repeat arrives after
+			// the session is already open. Acting on one a second time would rewind the
+			// count and throw away the packets held for the gap it rewound into.
+			if (!this.sessionOpen) {
+				// The session is open. The state dump follows and nothing is usable until
+				// it closes.
+				this.sessionOpen = true
+				this.lastReceivedId = packetId
+				this.held.clear()
+			}
 			this.sendAck()
 			return
 		}

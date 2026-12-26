@@ -6,49 +6,30 @@
  */
 
 const { AtemConnection } = require('./atemprotocol.js')
-const { Loudness, Peak } = require('../ballistics.js')
-const { Answers, MIX_ID, MIX_NAME } = require('../source.js')
+const { Hold, Loudness, Peak } = require('../ballistics.js')
+const { Answers, LATCH_MS, MIX_ID, MIX_NAME } = require('../source.js')
 
 /*
- * WHICH METERING POINT IS WHICH, AND WHAT A LEVEL FIELD MEANS.
+ * A level command carries three pairs of readings for a source. The first two
+ * belong to the dynamics processor, its input and its output, and both stand
+ * before the fader; only the third is past it. The contract takes two of the
+ * three, so the incoming bar is drawn from the first and the outgoing bar from
+ * the third.
  *
- * UNVERIFIED. Nothing below has been read off a desk. The level command carries
- * three pairs of readings per source and the contract takes two, so this table
- * is the whole of that choice and correcting it is an edit here and nowhere
- * else. The machine's own documentation names one metering point for a source,
- * its output, and gives levels as decibels with a level and a peak together.
- *
- * A level command carries three pairs, and the machine's own documentation
- * splits them across two callbacks: the first two belong to the dynamics
- * processor, its input and its output, and the third belongs to the source
- * itself. The gain reduction of the expander, the compressor and the limiter
- * sits between the first two in the packet, which is the same statement made in
- * the layout.
- *
- *   pre   the dynamics input, which stands before the fader
- *   post  the source output, which stands after it
- *
- * The dynamics output is read and not used: it is still before the fader, so
- * drawing it as the outgoing bar would make a fader move nothing.
- *
- * The packet's peak fields are the highest reading since the operator last
- * reset them rather than the peak of the moment, so they are not what a falling
- * bar is drawn from: the bar and the line both come from the level, and the
- * module's own curves separate them.
+ * The peak field beside each level is the highest reading since the operator last
+ * reset it rather than the peak of the moment, so both bars are drawn from the
+ * level and the module's own curves separate them.
  */
 const PRE_POINT = 'input'
 const POST_POINT = 'third'
 
-// What one unit of a level field is worth. The fader and gain fields are
-// documented over ranges that fit only this scale.
+// What one unit of a level field is worth.
 const LEVEL_PER_DB = 100
 
 // At or below this many decibels a reading counts as nothing at all.
 const SILENT_DB = -120
 
-// Where the audio has to arrive for a source to count as on air. The machine's
-// own documentation defines its mixed-in flag against the program bus. A desk
-// whose outputs are routed separately would need this to become a setting.
+// Where the audio has to arrive for a source to count as on air.
 const DESTINATION = 'program'
 
 // The three states a source's mix option takes.
@@ -192,7 +173,9 @@ class Source {
 
 		// The master out, which the switcher meters itself and which carries processing
 		// and a fader of its own.
-		this.master = { channels: [], volume: 1, stages: {}, lastLevelAt: undefined }
+		// volume stays undefined until the switcher sends it: a fader invented at unity
+		// reads exactly like one that was measured.
+		this.master = { channels: [], volume: undefined, stages: {}, lastLevelAt: undefined }
 
 		// Each input's name, by input id.
 		this.names = new Map()
@@ -211,6 +194,10 @@ class Source {
 		// arriving.
 		this.loudness = new Loudness()
 		this.peakFall = new Peak()
+
+		// The highest reading of the last few frames, so a peak that lasts one frame is
+		// still there when the button is next painted.
+		this.latch = new Hold()
 
 		this.lastFrameAt = undefined
 		this.catalogTimer = null
@@ -245,6 +232,13 @@ class Source {
 			clearTimeout(this.catalogTimer)
 			this.catalogTimer = null
 		}
+		// What was learned belongs to the switcher that was being read. Keeping it over a
+		// stop would serve the previous switcher's channels, at their last heights, as live.
+		this.sources.clear()
+		this.names.clear()
+		this.tally.clear()
+		this.master = { channels: [], volume: undefined, stages: {}, lastLevelAt: undefined }
+		this.lastFrameAt = undefined
 		this.connection.close()
 	}
 
@@ -283,6 +277,11 @@ class Source {
 		return split
 	}
 
+	/** Always so once connected: the dump that opens the session names every source. */
+	listRead() {
+		return true
+	}
+
 	/** Everything known about one source, or undefined if it is not one of ours. */
 	get(id) {
 		const entry = this.sources.get(id)
@@ -308,7 +307,8 @@ class Source {
 	 * contract calls a source off air only where it is known to be.
 	 */
 	reaches(entry) {
-		if (entry.mixOption === MIX_OFF) return false
+		// Audio switched off is carried by the mute, and saying it twice draws the same
+		// state as a mute and as a mis-routing at once, which no OBS input does.
 		if (entry.mixOption !== MIX_FOLLOWS_VIDEO) return true
 		const tally = this.tally.get(entry.index)
 		if (!tally) return true
@@ -356,16 +356,20 @@ class Source {
 	 * compressor, a limiter and a fader of its own, and all four are read.
 	 */
 	getMix() {
-		return { volume: this.master.volume, filters: this.stagesOf(this.master) }
+		return { volume: this.master.volume ?? null, filters: this.stagesOf(this.master) }
 	}
 
 	/** Whether the level commands are arriving at all, asked of the feed rather than per source. */
 	feedIsAlive() {
-		return this.lastFrameAt !== undefined && Date.now() - this.lastFrameAt <= FEED_SILENCE_MS
+		if (this.lastFrameAt === undefined) return false
+		const since = Date.now() - this.lastFrameAt
+		return since >= 0 && since <= FEED_SILENCE_MS
 	}
 
 	isReporting(entry) {
-		return entry.lastLevelAt !== undefined && Date.now() - entry.lastLevelAt <= SOURCE_SILENCE_MS
+		if (entry.lastLevelAt === undefined) return false
+		const since = Date.now() - entry.lastLevelAt
+		return since >= 0 && since <= SOURCE_SILENCE_MS
 	}
 
 	handleStatus(state, message) {
@@ -434,6 +438,8 @@ class Source {
 				smoothedLoudness: this.loudness.reading(`${key}:out`, index, outgoing, now),
 				fallingPeak: this.peakFall.reading(`${key}:out`, index, outgoing, now),
 				fallingInputPeak: this.peakFall.reading(`${key}:in`, index, incoming, now),
+				latchedPost: this.latch.highest(`${key}:out`, index, outgoing, now, LATCH_MS),
+				latchedPre: this.latch.highest(`${key}:in`, index, incoming, now, LATCH_MS),
 			}
 		})
 	}
@@ -565,6 +571,7 @@ class Source {
 		}
 		this.loudness.forget(keep)
 		this.peakFall.forget(keep)
+		this.latch.forget(keep)
 	}
 }
 

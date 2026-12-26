@@ -5,8 +5,8 @@
  */
 
 const { ObsConnection } = require('./obswebsocket.js')
-const { Loudness, Peak } = require('../ballistics.js')
-const { Answers, MIX_ID, MIX_NAME } = require('../source.js')
+const { Hold, Loudness, Peak } = require('../ballistics.js')
+const { Answers, LATCH_MS, MIX_ID, MIX_NAME } = require('../source.js')
 
 // How often which track the stream sends is read again. OBS sends no event when
 // a profile setting changes.
@@ -58,10 +58,31 @@ class Source {
 		this.loudness = new Loudness()
 		this.peakFall = new Peak()
 
+		// The highest reading of the last few frames, so a peak that lasts one frame is
+		// still there when the button is next painted.
+		this.latch = new Hold()
+
 		// Set while a filter sweep is waiting to run.
 		this.filterTimer = null
 
 		this.trackTimer = null
+
+		// Whether a catalog sweep is running, and whether another was asked for while
+		// it was.
+		this.reading = false
+		this.readAgain = false
+
+		// Which connection the running sweep belongs to. A sweep is a long run of
+		// awaited requests and stopping cannot interrupt it, so it checks this before
+		// writing anything and drops out where the number has moved on.
+		this.generation = 0
+
+		// Whether OBS has said which inputs exist since this connection was made.
+		this.listed = false
+
+		// When the last levels frame arrived, which is how a live feed is told from a
+		// connection that is up and saying nothing.
+		this.lastFrameAt = 0
 	}
 
 	/**
@@ -99,6 +120,13 @@ class Source {
 			clearTimeout(this.filterTimer)
 			this.filterTimer = null
 		}
+		// What was learned belongs to the machine that was being read. Keeping it over a
+		// stop would serve the previous machine's inputs, at their last heights, as live.
+		this.generation++
+		this.listed = false
+		this.inputs.clear()
+		this.streamTrack = 1
+		this.lastFrameAt = 0
 		this.connection.close()
 	}
 
@@ -115,6 +143,11 @@ class Source {
 		return [{ id: MIX_ID, name: MIX_NAME }, ...inputs]
 	}
 
+	/** Whether an id missing from the list is known to be missing from OBS. */
+	listRead() {
+		return this.listed
+	}
+
 	/** Everything known about one source, or undefined if it is not one of ours. */
 	get(id) {
 		const input = this.inputs.get(id)
@@ -123,7 +156,7 @@ class Source {
 			name: input.name,
 			channels: input.channels,
 			muted: !!input.muted,
-			volume: input.volume,
+			volume: input.swept ? input.volume : null,
 			reaches: feedsStream(input.tracks, this.streamTrack),
 			filters: input.filters,
 			reporting: input.reporting,
@@ -137,7 +170,7 @@ class Source {
 	readings(id) {
 		if (!this.feedIsAlive()) return null
 		const known = this.inputs.get(id)
-		if (!known || !known.reporting) return null
+		if (!known || !known.reporting || !known.swept) return null
 		return known.channels
 	}
 
@@ -169,10 +202,14 @@ class Source {
 
 	/** Whether the level events are arriving at all, asked of the feed rather than per input. */
 	feedIsAlive() {
-		return this.lastFrameAt !== undefined && Date.now() - this.lastFrameAt <= FEED_SILENCE_MS
+		// A system clock put back would otherwise hold a dead feed alive.
+		const since = Date.now() - this.lastFrameAt
+		return since >= 0 && since <= FEED_SILENCE_MS
 	}
 
 	handleStatus(state, message) {
+		// Inputs may have been added while the connection was away.
+		if (state === 'connected') this.listed = false
 		this.handlers.onStatus(state, message)
 		if (state === 'connected') this.refreshCatalog()
 	}
@@ -195,11 +232,8 @@ class Source {
 			if (!uuid) continue
 			named.add(uuid)
 
-			// A frame may name an input before the catalog has reached it. What
-			// blankInput fills in is assumed rather than read: unmuted, unity and no
-			// tracks, which feedsStream reads as reaching the stream, so such an
-			// input draws as open, at unity and on air until refreshCatalog answers
-			// for it.
+			// A frame may name an input before the catalog has reached it. Its levels are
+			// kept and readings() withholds them until its settings have been read.
 			const known = this.inputs.get(uuid) ?? this.blankInput(entry.inputName)
 			known.name = entry.inputName ?? known.name
 			known.channels = (entry.inputLevelsMul ?? []).map((channel, index) => {
@@ -213,6 +247,8 @@ class Source {
 					smoothedLoudness: this.loudness.reading(`${uuid}:out`, index, loudness, now),
 					fallingPeak: this.peakFall.reading(`${uuid}:out`, index, post, now),
 					fallingInputPeak: this.peakFall.reading(`${uuid}:in`, index, pre, now),
+					latchedPost: this.latch.highest(`${uuid}:out`, index, post, now, LATCH_MS),
+					latchedPre: this.latch.highest(`${uuid}:in`, index, pre, now, LATCH_MS),
 				}
 			})
 			known.reporting = true
@@ -237,6 +273,10 @@ class Source {
 			volume: 1,
 			filters: [],
 			reporting: false,
+			// Whether this input's mute, fader and routing have been read. Until they have,
+			// what blankInput put there is unmuted, unity and reaching the stream, none of
+			// it measured.
+			swept: false,
 		}
 	}
 
@@ -268,6 +308,7 @@ class Source {
 			case 'InputRemoved':
 			case 'InputNameChanged':
 			case 'CurrentProfileChanged':
+			case 'CurrentSceneCollectionChanged':
 				this.refreshCatalog()
 				break
 
@@ -289,13 +330,38 @@ class Source {
 	 */
 	async refreshCatalog() {
 		if (!this.connection.isReady) return
-		// A long run of requests, so a second read starting while the first is still
-		// going is refused rather than piling up.
-		if (this.reading) return
+		// A long run of requests. One asked for while a sweep is going is run after it
+		// rather than piling up, since the list it would have taken has moved on.
+		if (this.reading) {
+			this.readAgain = true
+			return
+		}
 		this.reading = true
-
 		try {
+			await this.sweepCatalog(this.generation)
+		} finally {
+			this.reading = false
+		}
+
+		if (this.readAgain) {
+			this.readAgain = false
+			await this.refreshCatalog()
+		}
+	}
+
+	/** One sweep, abandoned where the connection it was started for has been stopped. */
+	async sweepCatalog(run) {
+		try {
+			// The inputs the catalog already held when the sweep began. An input created
+			// while it runs is absent from a list taken before it and must not be pruned.
+			const held = new Set(this.inputs.keys())
+			// Read first, since every input is judged against it.
+			await this.readStreamTrack()
 			const { inputs = [] } = await this.connection.request('GetInputList')
+			if (run !== this.generation) return
+
+			// Every input is entered before any is asked about, so a button naming one is
+			// not taken for a button naming nothing while the rest are read.
 			const present = new Set()
 			for (const input of inputs) {
 				const uuid = input.inputUuid
@@ -304,23 +370,27 @@ class Source {
 				const known = this.inputs.get(uuid) ?? this.blankInput(input.inputName)
 				known.name = input.inputName ?? known.name
 				this.inputs.set(uuid, known)
+			}
+			this.listed = true
+
+			for (const uuid of present) {
 				await this.readRouting(uuid)
+				if (run !== this.generation) return
 			}
 
 			// An input deleted in OBS is simply absent from the next list. This runs
 			// only where a list actually arrived: a request that failed says nothing
 			// about what exists.
 			for (const uuid of [...this.inputs.keys()]) {
-				if (!present.has(uuid)) this.inputs.delete(uuid)
+				if (!present.has(uuid) && held.has(uuid)) this.inputs.delete(uuid)
 			}
 			this.forgetMissing(present)
 		} catch (error) {
 			this.handlers.onLog('debug', `could not read the input list: ${error.message}`)
 		}
 
-		await this.readStreamTrack()
+		if (run !== this.generation) return
 		this.handlers.onChanged()
-		this.reading = false
 	}
 
 	/**
@@ -339,6 +409,7 @@ class Source {
 		}
 		this.loudness.forget(keep)
 		this.peakFall.forget(keep)
+		this.latch.forget(keep)
 	}
 
 	/**
@@ -348,8 +419,10 @@ class Source {
 	 */
 	async readFilters(uuid) {
 		if (!uuid || !this.connection.isReady) return
+		const run = this.generation
 		try {
 			const result = await this.connection.request('GetSourceFilterList', { sourceUuid: uuid })
+			if (run !== this.generation) return
 			this.patchInput(uuid, { filters: (result.filters ?? []).map((filter) => !!filter.filterEnabled) })
 		} catch (error) {
 			// A source that cannot hold filters simply has none, so this is not a
@@ -388,37 +461,45 @@ class Source {
 	 * none of the three, which is why the failures are quiet.
 	 */
 	async readRouting(uuid) {
+		const run = this.generation
+		// Each answer is stored as it arrives: held back, it would overwrite a change
+		// OBS announced in the meantime.
+		const store = (fields) => {
+			if (run === this.generation) this.patchInput(uuid, fields)
+		}
 		try {
 			const tracks = await this.connection.request('GetInputAudioTracks', { inputUuid: uuid })
-			this.patchInput(uuid, { tracks: tracks.inputAudioTracks ?? {} })
+			store({ tracks: tracks.inputAudioTracks ?? {} })
 		} catch {
 			// An input without audio has no tracks, which is drawn as reaching the
 			// stream.
 		}
 		try {
 			const mute = await this.connection.request('GetInputMute', { inputUuid: uuid })
-			this.patchInput(uuid, { muted: !!mute.inputMuted })
+			store({ muted: !!mute.inputMuted })
 		} catch {
 			// Same, and the input stays drawn as unmuted.
 		}
 		try {
 			const volume = await this.connection.request('GetInputVolume', { inputUuid: uuid })
-			this.patchInput(uuid, { volume: volume.inputVolumeMul ?? 1 })
+			store({ volume: volume.inputVolumeMul ?? 1 })
 		} catch {
 			// Same, and the knob stays drawn at unity.
 		}
 		await this.readFilters(uuid)
+		// A connection lost on the way answered nothing, which is not a failed read.
+		if (this.connection.isReady) store({ swept: true })
 	}
 
 	/**
 	 * Which track the stream sends: track 1 in simple output mode, and whatever
 	 * the profile holds in advanced mode.
 	 *
-	 * WHERE THE ANSWER CANNOT BE READ, TRACK 1 IS ASSUMED, both when none of the
-	 * parameter names answers and when the request fails outright. On a profile
-	 * sending another track, every input routed to track 1 is then drawn as
-	 * reaching the stream when nothing on it does, and nothing on the button says
-	 * so.
+	 * WHERE THE ANSWER CANNOT BE READ, TRACK 1 IS ASSUMED, which happens when none
+	 * of the parameter names answers. On a profile sending another track, every
+	 * input routed to track 1 is then drawn as reaching the stream when nothing on
+	 * it does, and nothing on the button says so. A request that fails outright
+	 * leaves the track last read standing, since it says nothing about what changed.
 	 */
 	async readStreamTrack() {
 		if (!this.connection.isReady) return
@@ -448,9 +529,8 @@ class Source {
 			// None of the names answered with a track number. Assumed, as above.
 			this.streamTrack = 1
 		} catch (error) {
-			// The request failed, so nothing is known about the track. Assumed, as
-			// above, and said in the log.
-			this.streamTrack = 1
+			// The track last read stands. Resetting it here would drop every member of the
+			// mix and raise the off-track warning on a profile sending any other track.
 			this.handlers.onLog('debug', `could not read the stream track: ${error.message}`)
 		}
 	}

@@ -33,6 +33,10 @@ const REQUEST_TIMEOUT_MS = 5000
 // identified.
 const HANDSHAKE_TIMEOUT_MS = 10000
 
+// How long an open socket that reported an error is given to close on its own
+// before the connection is given up for it.
+const LOST_GRACE_MS = 2000
+
 // What is reported when nothing answers at the address at all.
 const NO_CONNECTION = 'No connection to OBS. Is the WebSocket server switched on?'
 
@@ -80,6 +84,7 @@ class ObsConnection {
 		this.nextRequestId = 1
 		this.reconnectTimer = null
 		this.handshakeTimer = null
+		this.lostTimer = null
 		this.wanted = false
 		this.identified = false
 
@@ -118,6 +123,9 @@ class ObsConnection {
 	}
 
 	connect(config) {
+		// Closed first, or connecting twice leaves a socket nobody holds a handle to,
+		// still open and still being answered.
+		this.close()
 		this.wanted = true
 		this.failed = false
 		this.config = config
@@ -129,6 +137,7 @@ class ObsConnection {
 		this.failed = false
 		this.clearReconnect()
 		this.clearHandshake()
+		this.clearLost()
 		this.failPending('connection closed')
 		if (this.socket) {
 			const socket = this.socket
@@ -175,7 +184,9 @@ class ObsConnection {
 			this.handshakeTimer = null
 			if (socket !== this.socket || this.identified) return
 			this.dropSocket()
-			this.fail(`OBS at ${url} accepted the connection and then said nothing.`)
+			// An address that drops what is sent to it reaches the deadline without the
+			// socket ever opening, and nothing was accepted there.
+			this.fail(opened ? `OBS at ${url} accepted the connection and then said nothing.` : NO_CONNECTION)
 		}, HANDSHAKE_TIMEOUT_MS)
 
 		socket.addEventListener('message', (event) => this.receive(event.data))
@@ -186,25 +197,42 @@ class ObsConnection {
 			if (socket !== this.socket) return
 			// A socket whose opening handshake fails fires this event and no close event,
 			// so for a far end that is not there this is the only notice there will be.
-			// Once it is open, the close event that follows carries the reporting.
-			if (opened) return
-			this.clearHandshake()
-			this.dropSocket()
-			this.fail(NO_CONNECTION)
+			if (!opened) {
+				this.clearHandshake()
+				this.dropSocket()
+				this.fail(NO_CONNECTION)
+				return
+			}
+			// Once it is open the close event normally carries the reporting. Where none
+			// follows, the connection would read as healthy with nothing behind it.
+			if (this.lostTimer) return
+			this.lostTimer = setTimeout(() => {
+				this.lostTimer = null
+				if (socket !== this.socket) return
+				this.clearHandshake()
+				this.dropSocket()
+				this.fail('The connection to OBS was lost.')
+			}, LOST_GRACE_MS)
 		})
 		socket.addEventListener('close', (event) => {
 			if (socket !== this.socket) return
 			const wasIdentified = this.identified
-			this.identified = false
-			this.toldLevels = null
 			this.clearHandshake()
-			this.failPending('connection lost')
+			this.dropSocket()
 			this.fail(describeClose(event, wasIdentified))
 		})
 	}
 
+	clearLost() {
+		if (this.lostTimer) {
+			clearTimeout(this.lostTimer)
+			this.lostTimer = null
+		}
+	}
+
 	/** Let go of the current socket without giving up on reconnecting. */
 	dropSocket() {
+		this.clearLost()
 		const socket = this.socket
 		this.socket = null
 		this.identified = false
@@ -291,9 +319,9 @@ class ObsConnection {
 				this.identify(message.d)
 				break
 			case OP_IDENTIFIED: {
-				// Identified answers Reidentify as well as Identify, which the protocol document
-				// does not say plainly. Only the first one opens a session, and none of them may
-				// reset what the session has already been told it is subscribed to.
+				// Identified answers Reidentify as well as Identify. Only the first one opens a
+				// session, and none of them may reset what the session has already been told it
+				// is subscribed to.
 				const opened = !this.identified
 				this.identified = true
 				this.failed = false

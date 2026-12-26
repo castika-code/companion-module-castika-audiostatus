@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+# A later push to the same branch or tag makes an earlier run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build the module package
@@ -11,7 +16,7 @@ jobs:
     timeout-minutes: 5
 
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
@@ -40,9 +45,30 @@ jobs:
       - name: Build the package
         run: yarn package
 
-      - name: Attach the package to the release
+      - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
-        env:
+        with:
+          name: package
+          path: castika-audiostatus-*.tgz
+          if-no-files-found: error
+
+  release:
+    name: Attach the package to the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    # The one job that writes, and only a tag reaches it.
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"

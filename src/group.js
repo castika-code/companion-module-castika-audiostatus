@@ -2,18 +2,20 @@
  * Working out which buttons belong to the same meter.
  *
  * Nobody declares a block. Buttons set to show the same thing, sitting next to
- * each other, become one meter covering the ground they occupy. The shape does
- * not have to be a rectangle: three buttons in an L are painted as the two by two
- * they sit in, and the corner nobody claimed is not drawn.
+ * each other, become one meter covering the ground they occupy, as long as that
+ * ground is a filled rectangle. A shape with a gap in it, three buttons in an L
+ * among them, would be painted as the rectangle it sits in, and whatever of the
+ * picture fell on the missing ground would be drawn nowhere: a channel carrying
+ * sound would stand empty on the button that holds the rest of it. Each button of
+ * such a shape is given a meter of its own instead.
  */
 
 /**
  * Everything about a button that decides which meter it belongs to.
  *
- * The scale and the meter size are part of it because both change where a bar
- * starts and stops, so two neighbors that disagreed would make nonsense of the
- * join. The scale handed in is the resolved one, so two buttons both following
- * the connection still join.
+ * The scale and the meter size are part of it: both change where a bar starts and
+ * stops. The scale handed in is the resolved one, so two buttons both following the
+ * connection still join.
  */
 function meterKey(options) {
 	return JSON.stringify({
@@ -40,7 +42,10 @@ function group(buttons) {
 	const meters = []
 	for (const members of byKey.values()) {
 		for (const island of islands(members)) {
-			meters.push(describe(island))
+			const meter = describe(island)
+			const cells = new Set(island.map((button) => `${button.row},${button.column}`)).size
+			if (cells === meter.rows * meter.cols) meters.push(meter)
+			else for (const button of island) meters.push(describe([button]))
 		}
 	}
 	return meters

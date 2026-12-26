@@ -7,7 +7,10 @@
 set -euo pipefail
 SRC="$(cd "$(dirname "$0")" && pwd -P)"
 BUILD="${AUDIOSTATUS_BUILD_DIR:-$HOME/audiostatus-build}"
-YARN="npx --yes @yarnpkg/cli-dist@4.17.0"  # yarn 4 without needing corepack here
+# yarn without needing corepack here, at the version package.json declares.
+# Trailing +sha... where corepack has written one, which npx cannot resolve.
+YARN_VERSION=$(node -p "require('$SRC/package.json').packageManager.split('@').pop().split('+')[0]")
+YARN="npx --yes @yarnpkg/cli-dist@$YARN_VERSION"
 
 mkdir -p "$BUILD"
 rsync -a --delete --exclude node_modules --exclude pkg --exclude '*.tgz' --exclude .yarn --exclude .git "$SRC/" "$BUILD/"

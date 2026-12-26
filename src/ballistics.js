@@ -14,8 +14,7 @@ const STEP_SCALE = 0.99
 // The loudest either curve may stand.
 const CEILING_DB = 0
 
-// How long the peak mark stands, after the fader. Long enough to outlast the
-// bar's own fall.
+// How long the peak mark stands, after the fader.
 const PEAK_HOLD_MS = 4000
 
 // How long it stands before the fader.
@@ -118,7 +117,9 @@ class Hold extends Remembers {
 	highest(key, index, value, now, duration) {
 		const channel = `${key}:${index}`
 		const held = this.standing.get(channel)
-		if (!held || value >= held.value || now - held.at > duration) {
+		// A system clock put back would otherwise leave the mark standing.
+		const stale = !held || now - held.at > duration || now < held.at
+		if (stale || value >= held.value) {
 			this.standing.set(channel, { value, at: now })
 			return value
 		}

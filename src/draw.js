@@ -1,8 +1,8 @@
 const { Canvas } = require('./png.js')
 const { State } = require('./source.js')
 
-// Colors.
-const BACKGROUND = [0, 0, 0]
+// Colors. The background is not among them: a new canvas is already black, which
+// is what the margin around a meter has to be.
 const BAR_EMPTY = [26, 26, 26]
 // The empty part of an incoming bar whose source carries a filter that is
 // switched on.
@@ -68,10 +68,14 @@ function paletteFor(name, style) {
 	return { ...(PALETTES[name] ?? PALETTES.default), gradient: style === 'gradient' }
 }
 
+// The narrowest a bar is drawn, and what a run of them is seated at before the
+// gaps between them are given anything.
+const MIN_BAR = 2
+
 // Geometry, as fractions of one button, so the same code serves every key size.
 // The margins keep the drawing off the curve of the key cap.
 const SIDE_MARGIN = 0.1
-const END_MARGIN = 0.11
+const END_MARGIN = 0.125
 
 // The end margin of a button set to the taller size, top and bottom.
 const END_MARGIN_MAX = 0.05
@@ -167,6 +171,9 @@ function levelColor(at, palette, scale, offTrack = false) {
 	const [low, mid, high] = palette.bands
 	if (at >= scale.maximum) return high
 	if (!palette.gradient) return at < scale.alignment ? low : mid
+	// A window whose turns both sit above the top of the bar takes the lowest band
+	// whole, as the stripes do, rather than climbing toward a band it never reaches.
+	if (scale.alignment >= 1) return low
 	if (at < scale.alignment) return mix(low, mid, at / scale.alignment)
 	return mix(mid, high, (at - scale.alignment) / (scale.maximum - scale.alignment))
 }
@@ -206,16 +213,26 @@ function between(a, b, sizes) {
  * Lay a run of items across one span. Every bar in the run is given the same
  * whole number of pixels, and the pixels they cannot divide go to the gaps
  * between them, one to a gap and spread across them, which spends the whole span.
+ *
+ * The gaps give way before the bars do, and the run never reaches past the span:
+ * a span too tight to seat its bars at the usual spacing is drawn closed up, and
+ * one too tight to seat them at all draws nothing rather than off the button.
  */
 function place(items, from, to, sizes) {
-	const gaps = items.slice(1).map((item, i) => between(items[i], item, sizes))
-	const inner = gaps.reduce((total, gap) => total + gap, 0)
 	const bars = items.filter((item) => item.kind === 'bar').length
 	const faders = items.length - bars
 	const start = Math.round(from)
-	const space = Math.round(to) - start - faders * sizes.faderWidth - inner
-	const width = Math.max(2, Math.floor(space / bars))
-	const over = Math.max(0, space - width * bars)
+	const room = Math.round(to) - start - faders * sizes.faderWidth
+
+	const asked = items.slice(1).map((item, i) => between(items[i], item, sizes))
+	const wanted = asked.reduce((total, gap) => total + gap, 0)
+	const allowed = Math.max(0, Math.min(wanted, room - bars * MIN_BAR))
+	const gaps = wanted > 0 ? asked.map((gap) => Math.floor((gap * allowed) / wanted)) : asked
+
+	const inner = gaps.reduce((total, gap) => total + gap, 0)
+	const space = Math.max(0, room - inner)
+	const width = Math.floor(space / bars)
+	const over = space - width * bars
 
 	const boxes = []
 	let cursor = start
@@ -229,118 +246,16 @@ function place(items, from, to, sizes) {
 }
 
 /**
- * At least as many buttons as bars: each bar is given a whole number of them.
- * Buttons left over stay black and sit at the end away from the fader, so the
- * fader keeps its place against the outer margin.
+ * Where everything on a meter sits, before any of it is drawn.
+ *
+ * One run across the whole meter, however many buttons it covers. The bars are
+ * all one width because they are measured once, no button is left without a
+ * share of them, and a bar wider than a button carries across the join it lies
+ * over rather than stopping short of it.
  */
-function wholeButtons(items, barCount, ahead, sizes, unitWidth, cols, sideMargin, side) {
-	const per = Math.floor(cols / barCount)
-	const spare = cols - barCount * per
-	const first = (side === 'pre' ? spare : 0) * unitWidth
-	const step = per * unitWidth
-	const left = first + sideMargin
-	const right = first + barCount * step - sideMargin
-
-	// The gap between two bars is laid across the line where they meet, so the
-	// join falls in open space.
-	const after = Math.floor(sizes.gap / 2)
-	const before = sizes.gap - after
-	const edges = Array.from({ length: barCount }, (_, i) => ({
-		from: i === 0 ? left : first + i * step + after,
-		to: i === barCount - 1 ? right : first + (i + 1) * step - before,
-	}))
-
-	let fader = null
-	if (ahead === 0) {
-		fader = { kind: 'fader', x: left, width: sizes.faderWidth }
-		edges[0].from = left + sizes.faderWidth + sizes.faderGap
-	} else if (ahead === barCount) {
-		fader = { kind: 'fader', x: right - sizes.faderWidth, width: sizes.faderWidth }
-		edges[barCount - 1].to = right - sizes.faderWidth - sizes.faderGap
-	} else if (ahead > 0) {
-		// Astride the line the two bar groups meet at.
-		const x = Math.round(first + ahead * step - sizes.faderWidth / 2)
-		fader = { kind: 'fader', x, width: sizes.faderWidth }
-		edges[ahead - 1].to = x - sizes.faderGap
-		edges[ahead].from = x + sizes.faderWidth + sizes.faderGap
-	}
-
-	const boxes = fader ? [fader] : []
-	const bars = items.filter((item) => item.kind === 'bar')
-	bars.forEach((bar, i) => {
-		const x = Math.round(edges[i].from)
-		boxes.push({ ...bar, x, width: Math.max(2, Math.round(edges[i].to) - x) })
-	})
-	return boxes
-}
-
-/**
- * More bars than buttons: each button takes a whole number of them, as even a
- * share as the counts allow, the earlier buttons taking the odd one. Within a
- * button the bars share what is left after the margins and the fader.
- */
-function sharedButtons(items, barCount, ahead, sizes, unitWidth, cols, sideMargin) {
-	const base = Math.floor(barCount / cols)
-	let odd = barCount - base * cols
-	const counts = []
-	const starts = []
-	let running = 0
-	for (let k = 0; k < cols; k++) {
-		const mine = base + (odd > 0 ? 1 : 0)
-		if (odd > 0) odd--
-		counts.push(mine)
-		starts.push(running)
-		running += mine
-	}
-
-	const after = Math.floor(sizes.gap / 2)
-	const before = sizes.gap - after
-	const spans = counts.map((_, k) => ({
-		from: k === 0 ? sideMargin : k * unitWidth + after,
-		to: k === cols - 1 ? cols * unitWidth - sideMargin : (k + 1) * unitWidth - before,
-	}))
-
-	// Which button the fader belongs to, or the join it lies across.
-	let astride = null
-	let faderIn = -1
-	if (ahead === 0) faderIn = 0
-	else if (ahead === barCount) faderIn = cols - 1
-	else if (ahead > 0) {
-		const k = starts.indexOf(ahead)
-		if (k > 0) {
-			const x = Math.round(k * unitWidth - sizes.faderWidth / 2)
-			astride = { kind: 'fader', x, width: sizes.faderWidth }
-			spans[k - 1].to = x - sizes.faderGap
-			spans[k].from = x + sizes.faderWidth + sizes.faderGap
-		} else {
-			faderIn = counts.findIndex((count, i) => ahead > starts[i] && ahead < starts[i] + count)
-		}
-	}
-
-	const bars = items.filter((item) => item.kind === 'bar')
-	const boxes = astride ? [astride] : []
-	for (let k = 0; k < cols; k++) {
-		const run = []
-		for (let i = 0; i < counts[k]; i++) {
-			if (faderIn === k && ahead === starts[k] + i) run.push({ kind: 'fader' })
-			run.push(bars[starts[k] + i])
-		}
-		if (faderIn === k && ahead === starts[k] + counts[k]) run.push({ kind: 'fader' })
-		boxes.push(...place(run, spans[k].from, spans[k].to, sizes))
-	}
-	return boxes
-}
-
-/** Where everything on a meter sits, before any of it is drawn. */
-function layout(items, sizes, unitWidth, cols, sideMargin, side) {
-	const barCount = items.filter((item) => item.kind === 'bar').length
-	if (barCount === 0) return []
-	const faderAt = items.findIndex((item) => item.kind === 'fader')
-	const ahead = faderAt < 0 ? -1 : items.slice(0, faderAt).filter((item) => item.kind === 'bar').length
-
-	return cols >= barCount
-		? wholeButtons(items, barCount, ahead, sizes, unitWidth, cols, sideMargin, side)
-		: sharedButtons(items, barCount, ahead, sizes, unitWidth, cols, sideMargin)
+function layout(items, sizes, unitWidth, cols, sideMargin) {
+	if (!items.some((item) => item.kind === 'bar')) return []
+	return place(items, sideMargin, cols * unitWidth - sideMargin, sizes)
 }
 
 /** Sparse diagonal lines, the usual way of saying "no reading here". */
@@ -407,8 +322,8 @@ function paint(width, height, unitWidth, unitHeight, spec) {
 	const palette = paletteFor(paletteName, style)
 	const scale = scaleFor(scaleName)
 
+	// A new canvas is already the background color, so nothing is painted here.
 	const canvas = new Canvas(width, height)
-	canvas.fill(BACKGROUND)
 
 	// Feeding a track the stream ignores has no level of its own, so it takes the
 	// bars and the strips above them, alternating them into the palette's alarm
@@ -448,7 +363,7 @@ function paint(width, height, unitWidth, unitHeight, spec) {
 	const sizes = { gap, faderGap, faderWidth }
 	const items = itemsOf(groups, channels)
 	const cols = Math.max(1, Math.round(width / unitWidth))
-	const boxes = layout(items, sizes, unitWidth, cols, sideMargin, side)
+	const boxes = layout(items, sizes, unitWidth, cols, sideMargin)
 
 	for (const box of boxes) {
 		if (box.kind === 'fader') {
@@ -538,8 +453,7 @@ function drawMuteStrip(canvas, x, y, width, height, { muted, live }) {
 	canvas.rect(x, y, width, height, !live ? IDLE : muted ? MUTE_ON : MUTE_OPEN)
 }
 
-// A fader drawn as a fader: a thin track with a knob on it, which cannot be
-// mistaken for a level the way a filled column can.
+// A fader drawn as a fader: a thin track with a knob on it.
 function drawFader(canvas, x, y, width, height, { fader, live, unit, fixed = false, misset = false }) {
 	const grooveWidth = Math.max(1, Math.round(width / 3))
 	canvas.rect(x + Math.floor((width - grooveWidth) / 2), y, grooveWidth, height, live ? FADER_TRACK : IDLE)
@@ -597,22 +511,15 @@ function drawBar(
 	filtered = false,
 ) {
 	if (channel.state === State.NOT_LIVE || channel.state === State.NO_CONNECTION) {
-		// Nothing is being measured, so the bar is left hollow and hatched, the way
-		// a chart marks missing data. A button set to an input that is not here gets
-		// the hollow bar and the stroke instead, since no reading is missing there.
+		// Nothing is being measured, so the bar is left hollow and hatched. A button set
+		// to an input that is not here gets the hollow bar and the stroke instead, since
+		// no reading is missing there.
 		canvas.outline(x, y, width, height, filtered ? OUTLINE_FILTERED : OUTLINE)
 		if (!misset) hatch(canvas, x + 1, y + 1, width - 2, height - 2, filtered ? HATCH_FILTERED : HATCH)
 		return
 	}
 
 	canvas.rect(x, y, width, height, filtered ? BAR_EMPTY_FILTERED : BAR_EMPTY)
-
-	// The line the level must not cross, drawn on the empty bar so it can be seen
-	// before it is reached.
-	if (scale.marksMaximum) {
-		const redLineY = y + height - 1 - Math.round((height - 1) * scale.maximum)
-		canvas.rect(x, redLineY, width, 1, incoming ? dim(RED_LINE, 0.6) : RED_LINE)
-	}
 
 	// A floor line, so silence reads as a meter at rest.
 	canvas.rect(x, y + height - 2, width, 2, incoming ? dim(FLOOR, 0.6) : FLOOR)
@@ -626,28 +533,42 @@ function drawBar(
 	const postValue = incoming ? channel.pre : channel.post
 	const loudnessValue = incoming ? channel.pre : channel.loudness
 
+	// The fill ends on the row the loudness line and the hold mark are drawn on, so
+	// the line stays inside the bar, a reading at the top of the scale fills the bar
+	// to its top, and one at the permitted maximum reaches the line across it.
 	const peak = Math.round((height - 1) * position(postValue, scale))
-	for (let row = 0; row < peak; row++) {
-		const at = row / (height - 1)
-		// The incoming side is drawn back only below the line, so a source running
-		// hot stays red on both sides.
-		const shade = !incoming || at >= scale.maximum ? 1 : 0.6
-		canvas.rect(x, y + height - 1 - row, width, 1, dim(levelColor(at, palette, scale, offTrack), shade))
+	if (peak > 0) {
+		for (let row = 0; row <= peak; row++) {
+			const at = row / (height - 1)
+			// The incoming side is drawn back only below the line, so a source running
+			// hot stays red on both sides.
+			const shade = !incoming || at >= scale.maximum ? 1 : 0.6
+			canvas.rect(x, y + height - 1 - row, width, 1, dim(levelColor(at, palette, scale, offTrack), shade))
+		}
+	}
+
+	// The line the level must not cross, drawn over the fill rather than under it so
+	// that it is still there to read when the level is nearly on it.
+	if (scale.marksMaximum) {
+		const redLineY = y + height - 1 - Math.round((height - 1) * scale.maximum)
+		canvas.rect(x, redLineY, width, 1, incoming ? dim(RED_LINE, 0.6) : RED_LINE)
 	}
 
 	// Two things in one bar, the way OBS draws them: the filled part is the peak
 	// and the dark line inside it is the loudness.
 	if (!incoming) {
 		const loudness = Math.round((height - 1) * position(loudnessValue, scale))
-		if (loudness > 0 && peak > 0) canvas.rect(x, y + height - 1 - loudness, width, 1, VU_TICK)
+		// Kept inside the bar here rather than relying on the readings to arrive in order.
+		const inside = Math.min(loudness, peak)
+		if (inside > 0 && peak > 0) canvas.rect(x, y + height - 1 - inside, width, 1, VU_TICK)
 	}
 
 	// The highest the bar has been lately, left standing above it.
 	const hold = incoming ? channel.preHold : channel.hold
-	if (hold > 0) {
-		const holdY = y + height - 1 - Math.round((height - 1) * position(hold, scale))
-		canvas.rect(x, holdY, width, 1, PEAK_HOLD)
-	}
+	// Asked of the height the mark would be drawn at rather than of the reading, so a
+	// reading too faint to raise it off the floor does not whiten the floor line.
+	const holdRow = Math.round((height - 1) * position(hold, scale))
+	if (holdRow > 0) canvas.rect(x, y + height - 1 - holdRow, width, 1, PEAK_HOLD)
 }
 
 /** The blink phase, on for half a second and off for half a second. */

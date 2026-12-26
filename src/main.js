@@ -49,6 +49,13 @@ function connectionScale(name) {
 // A bar that reaches full scale stays red for at least this long.
 const CLIP_HOLD_MS = 1000
 
+/** The highest recent reading of a channel, after the fader and before it. */
+const latchedPost = (channel) => channel.latchedPost ?? channel.post
+const latchedPre = (channel) => channel.latchedPre ?? channel.pre
+
+/** Where a fader's knob is drawn, or null for one that has not been read. */
+const knobAt = (volume) => (volume == null ? null : faderPosition(volume))
+
 // How long the levels go on arriving after the last meter button has gone.
 const WATCH_OFF_DELAY_MS = 5000
 
@@ -61,18 +68,17 @@ class AudioStatusInstance extends InstanceBase {
 		// defines, so the drawing, the feedbacks and the presets carry nothing about
 		// either one. The settings object is handed over rather than copied out of,
 		// since the source reads the address off it every time it opens.
-		const Source = this.config.device === 'atem' ? AtemSource : ObsSource
-		this.source = new Source(this.config, {
-			onStatus: (state, message) => this.handleStatus(state, message),
-			onChanged: () => this.catalogChanged(),
-			onLog: (level, message) => this.log(level, message),
-		})
+		this.source = this.makeSource()
 
 		// Every button showing a meter, by feedback id, with where it sits.
 		this.buttons = new Map()
 
 		// The picture each button is currently showing.
 		this.images = new Map()
+
+		// The pixels each button was last drawn from. Comparing these is far cheaper than
+		// encoding a picture, and most frames change nothing.
+		this.pixels = new Map()
 
 		// When each channel last hit full scale, so the red can be held.
 		this.clips = new Map()
@@ -83,14 +89,30 @@ class AudioStatusInstance extends InstanceBase {
 		// Nothing is drawn and no levels are asked for until a button wants a meter.
 		this.redrawTimer = null
 		this.idleTimer = null
+		this.stopped = false
 
 		this.source.start()
 		this.publishDefinitions()
 	}
 
+	/** The adapter for the machine the form names, wired to this connection. */
+	makeSource() {
+		const Source = this.config.device === 'atem' ? AtemSource : ObsSource
+		return new Source(this.config, {
+			onStatus: (state, message) => this.handleStatus(state, message),
+			onChanged: () => this.catalogChanged(),
+			onLog: (level, message) => this.log(level, message),
+		})
+	}
+
 	async destroy() {
+		// A feedback can still arrive after this, and nothing may arm a timer again: an
+		// interval left repainting a connection that is gone is never cleared by anything.
+		this.stopped = true
 		if (this.redrawTimer) clearInterval(this.redrawTimer)
 		if (this.idleTimer) clearTimeout(this.idleTimer)
+		this.redrawTimer = null
+		this.idleTimer = null
 		this.source?.stop()
 	}
 
@@ -100,6 +122,7 @@ class AudioStatusInstance extends InstanceBase {
 	 * applying a state already in force must cost nothing.
 	 */
 	startWatching() {
+		if (this.stopped) return
 		if (this.idleTimer) {
 			clearTimeout(this.idleTimer)
 			this.idleTimer = null
@@ -116,7 +139,7 @@ class AudioStatusInstance extends InstanceBase {
 	 * wait. A button counts whether or not its input is reporting anything.
 	 */
 	scheduleStopWatching() {
-		if (this.idleTimer || !this.redrawTimer) return
+		if (this.stopped || this.idleTimer || !this.redrawTimer) return
 		this.idleTimer = setTimeout(() => {
 			this.idleTimer = null
 			if (this.buttons.size > 0) return
@@ -164,22 +187,48 @@ class AudioStatusInstance extends InstanceBase {
 		const password = secrets ? (secrets.password ?? '') : (this.config?.password ?? '')
 		const next = { ...config, password }
 
+		// A different machine is a different adapter, not a reconnection.
+		const swapped = next.device !== this.config?.device
 		// Only the settings naming the machine are worth a reconnection; the colors
-		// change nothing OBS sends.
-		const moved = ['host', 'port', 'password', 'scheme'].some((field) => next[field] !== this.config?.[field])
+		// change nothing either machine sends.
+		const moved = ['host', 'port', 'password', 'scheme', 'atemHost'].some(
+			(field) => next[field] !== this.config?.[field],
+		)
 		// Field by field again: the source was handed this object and reads the address
 		// off it when it opens.
 		Object.assign(this.config, next)
-		if (!moved) return
+		if (!swapped && !moved) return
 
 		this.source.stop()
+		// Marks and timers are keyed by source id, and a switcher's ids are its position
+		// numbers, so they name different sound on a different machine at the same address.
+		this.clips.clear()
+		this.images.clear()
+		this.pixels.clear()
+		this.peaks = new Hold()
+		if (swapped) {
+			this.source = this.makeSource()
+			this.source.start()
+			// A meter already on a button wants levels from this machine as well.
+			if (this.redrawTimer) this.source.watchLevels(true)
+			this.publishDefinitions()
+			return
+		}
 		this.source.start()
 	}
 
 	/** A column nothing else will sit beside, kept stable per button. */
 	lonelyColumn(id) {
-		if (!this.lonely) this.lonely = new Map()
-		if (!this.lonely.has(id)) this.lonely.set(id, this.lonely.size * 2)
+		if (!this.lonely) {
+			this.lonely = new Map()
+			this.lonelyNext = 0
+		}
+		// Counted up rather than taken from the map's size, which repeats a column once an
+		// entry has been dropped and lands two previews of different sources in one cell.
+		if (!this.lonely.has(id)) {
+			this.lonely.set(id, this.lonelyNext)
+			this.lonelyNext += 2
+		}
 		return this.lonely.get(id)
 	}
 
@@ -208,7 +257,7 @@ class AudioStatusInstance extends InstanceBase {
 				label: '',
 				// The words are OBS's own, exactly as they appear on screen.
 				value:
-					'In OBS, open Tools, then WebSocket Server Settings, and tick Enable WebSocket server. ' +
+					'In OBS, open Tools, then WebSocket Server Settings, and check Enable WebSocket server. ' +
 					'Then enter the address, port and password below. Without the server OBS reports nothing ' +
 					'and the buttons stay dark.',
 			},
@@ -218,7 +267,7 @@ class AudioStatusInstance extends InstanceBase {
 				id: 'host',
 				isVisibleExpression: '$(options:device) == "obs"',
 				label: 'OBS IP / Hostname',
-				width: 6,
+				width: 12,
 				default: '127.0.0.1',
 				regex: Regex.HOSTNAME,
 			},
@@ -227,7 +276,7 @@ class AudioStatusInstance extends InstanceBase {
 				id: 'port',
 				isVisibleExpression: '$(options:device) == "obs"',
 				label: 'OBS Port',
-				width: 6,
+				width: 12,
 				default: 4455,
 				min: 1,
 				max: 65535,
@@ -347,7 +396,7 @@ class AudioStatusInstance extends InstanceBase {
 				type: 'advanced',
 				name: 'Audio level',
 				// Companion draws this under the title, at a size and a place we do not
-				// control, so the only lever is length.
+				// control.
 				description:
 					'Buttons that touch each other and match on Connection, Input Audio, Fader Side, ' +
 					'Scale and Meter Size join into one meter and draw the level.',
@@ -395,10 +444,8 @@ class AudioStatusInstance extends InstanceBase {
 						choices: METER_SIZES,
 					},
 					{
-						// disableAutoExpression is safe beside useVariables and does not stop the
-						// location arriving: the option parser sets parseVariables from the field
-						// being a textinput with useVariables, so a plain value with variables in it
-						// is expanded either way.
+						// disableAutoExpression does not stop the location arriving: a textinput
+						// carrying useVariables has its value expanded either way.
 						type: 'textinput',
 						id: 'location',
 						label: 'Button Location',
@@ -415,6 +462,7 @@ class AudioStatusInstance extends InstanceBase {
 				unsubscribe: (feedback) => {
 					this.buttons.delete(feedback.id)
 					this.images.delete(feedback.id)
+					this.pixels.delete(feedback.id)
 					// The column a preset preview was given goes with it, since previews come and
 					// go every time the Presets tab is opened.
 					this.lonely?.delete(feedback.id)
@@ -437,12 +485,7 @@ class AudioStatusInstance extends InstanceBase {
 	 * 2. The preset has to be `simple`, because Companion converts a legacy button
 	 *    and that conversion is what builds the element and writes the override. It
 	 *    also appends an inert imageBuffers layer that nothing feeds.
-	 * 3. A `layered` preset placing the same element by hand lands a button with no
-	 *    feedback on it at all.
-	 * 4. A feedback added by hand to a plain button gets no override either, since a
-	 *    plain button has no Image element to hang one on. Hence the order the help
-	 *    gives: Image element first, feedback second.
-	 * 5. Every option the form declares has to carry a value here, or Companion
+	 * 3. Every option the form declares has to carry a value here, or Companion
 	 *    marks the feedback invalid until somebody opens it.
 	 */
 	presetDefinitions() {
@@ -644,11 +687,13 @@ class AudioStatusInstance extends InstanceBase {
 					meter.rows === 1 && meter.cols === 1
 						? block
 						: block.crop(member.col * unit.width, member.row * unit.height, unit.width, unit.height)
-				const picture = share.toDataUrl()
-				if (this.images.get(member.id) !== picture) {
-					this.images.set(member.id, picture)
-					changed.push(member.id)
-				}
+				// Asked of the pixels, before the picture is encoded, because encoding is most
+				// of the cost of a repaint and a button that has not changed needs none of it.
+				const held = this.pixels.get(member.id)
+				if (held !== undefined && held.equals(share.pixels)) continue
+				this.pixels.set(member.id, Buffer.from(share.pixels))
+				this.images.set(member.id, share.toDataUrl())
+				changed.push(member.id)
 			}
 		}
 
@@ -684,19 +729,20 @@ class AudioStatusInstance extends InstanceBase {
 		// A source this connection has never heard of is a different fault from one
 		// that is merely out of the scene, and the two must not be drawn alike. Only
 		// while connected: with the far end away the list is whatever was last learned.
-		if (connected && !input) return this.missetSpec()
+		if (connected && !input && this.source.listRead()) return this.missetSpec()
 
 		const levels = connected ? this.source.readings(id) : null
 		const state = !connected ? State.NO_CONNECTION : State.NOT_LIVE
 
-		if (!levels) {
+		if (!levels || levels.length === 0) {
 			// Keep the number of bars the source last showed, so a meter does not change
-			// shape the moment its scene leaves the air.
-			const count = Math.max(1, input?.channels?.length ?? 2)
+			// shape the moment its scene leaves the air. A source that has never reported
+			// takes the stereo pair, since one bar where there are two is the wider mistake.
+			const count = input?.channels?.length || 2
 			return {
 				channels: Array.from({ length: count }, () => ({ state, post: 0, loudness: 0, pre: 0 })),
 				muted: !!input?.muted,
-				fader: input ? faderPosition(input.volume) : null,
+				fader: knobAt(input?.volume),
 				wrongTrack: false,
 				filters: input?.filters ?? [],
 				live: false,
@@ -708,7 +754,7 @@ class AudioStatusInstance extends InstanceBase {
 			channels: levels.map((channel, index) => {
 				// What the channel is doing is read off the reading rather than off the falling
 				// bar: a bar on its way down is a drawing convention.
-				const held = this.clipHold(`${id}:out`, index, channel.post, now)
+				const held = this.clipHold(`${id}:out`, index, latchedPost(channel), now)
 				return {
 					state: classify({
 						connected,
@@ -719,9 +765,9 @@ class AudioStatusInstance extends InstanceBase {
 					}),
 					// Held on its own: breaking up before the fader is a different fault from
 					// breaking up after it.
-					incomingClipping: this.clipHold(`${id}:in`, index, channel.pre, now),
-					hold: this.peaks.highest(`${id}:out`, index, channel.post, now, PEAK_HOLD_MS),
-					preHold: this.peaks.highest(`${id}:in`, index, channel.pre, now, INPUT_PEAK_HOLD_MS),
+					incomingClipping: this.clipHold(`${id}:in`, index, latchedPre(channel), now),
+					hold: this.peaks.highest(`${id}:out`, index, latchedPost(channel), now, PEAK_HOLD_MS),
+					preHold: this.peaks.highest(`${id}:in`, index, latchedPre(channel), now, INPUT_PEAK_HOLD_MS),
 					post: channel.fallingPeak ?? channel.post,
 					loudness: this.loudnessOf(channel),
 					pre: channel.fallingInputPeak ?? channel.pre,
@@ -763,7 +809,7 @@ class AudioStatusInstance extends InstanceBase {
 		// empty groove would read as a fader whose position could not be read.
 		const mix = connected ? this.source.getMix() : null
 		const own = {
-			fader: mix ? faderPosition(mix.volume) : 1,
+			fader: mix ? knobAt(mix.volume) : 1,
 			faderFixed: !mix,
 			filters: mix?.filters ?? [],
 		}
@@ -779,16 +825,23 @@ class AudioStatusInstance extends InstanceBase {
 				...own,
 				// With nothing arriving, a fader that cannot be read is drawn standing in
 				// the middle of its groove rather than claiming unity.
-				fader: mix ? faderPosition(mix.volume) : null,
+				fader: knobAt(mix?.volume),
 				wrongTrack: false,
 				live: false,
 			}
 		}
 
+		// A mono input is mixed into every channel of the output, so its one reading
+		// feeds them all rather than only the first.
+		const width = members.reduce((most, member) => Math.max(most, member.readings.length), 0)
 		const sums = []
+		for (let index = 0; index < width; index++) sums.push({ loudness: 0, post: 0, pre: 0, heardPost: 0, heardPre: 0 })
+
 		for (const member of members) {
-			member.readings.forEach((channel, index) => {
-				const sum = sums[index] ?? (sums[index] = { loudness: 0, post: 0, pre: 0, heardPost: 0, heardPre: 0 })
+			const mono = member.readings.length === 1
+			sums.forEach((sum, index) => {
+				const channel = mono ? member.readings[0] : member.readings[index]
+				if (!channel) return
 				// The mix keeps no curve of its own. Each member is already steadied and
 				// already falling, and scaling every member by one factor scales a root of
 				// squares by that factor, so the mix falls at the OBS rate when sound stops.
@@ -798,8 +851,8 @@ class AudioStatusInstance extends InstanceBase {
 				sum.pre += channel.fallingInputPeak * channel.fallingInputPeak
 				// The readings are summed as well, since the clip warning and the mark above
 				// the bar are questions about the sound rather than about the bar.
-				sum.heardPost += channel.post * channel.post
-				sum.heardPre += channel.pre * channel.pre
+				sum.heardPost += latchedPost(channel) ** 2
+				sum.heardPre += latchedPre(channel) ** 2
 			})
 		}
 
@@ -852,7 +905,9 @@ class AudioStatusInstance extends InstanceBase {
 		}
 		const last = this.clips.get(key)
 		if (last === undefined) return false
-		if (now - last < CLIP_HOLD_MS) return true
+		// A system clock put back would otherwise hold the red until it caught up again.
+		const since = now - last
+		if (since >= 0 && since < CLIP_HOLD_MS) return true
 		this.clips.delete(key)
 		return false
 	}
@@ -875,9 +930,8 @@ function upgradeMeterOptions(context, props) {
 		const options = feedback.options ?? {}
 		let changed = false
 
-		// A band was once held clear above the meter, with a setting to decide it. Both
-		// are gone, and an option that no longer exists is one Companion complains
-		// about at every start.
+		// An option that no longer exists is one Companion complains about at every
+		// start.
 		if (options.named !== undefined) {
 			delete options.named
 			changed = true
@@ -910,7 +964,7 @@ function upgradeMeterOptions(context, props) {
  * Give a button that predates the scale option its answer: follow the connection,
  * which is what these buttons have been doing all along.
  *
- * A second script rather than another line in the first: a connection that has
+ * A script of its own rather than another line in the first: a connection that has
  * run a script has recorded that it did and will never run it again.
  */
 function upgradeButtonScale(context, props) {
@@ -937,8 +991,7 @@ function upgradeButtonScale(context, props) {
  * level scales for a while; they belong to the connection, and a button holding
  * one names a value its own form cannot show.
  *
- * A third script rather than a line in the second, for the reason the second was
- * not a line in the first. The answer is to follow the connection.
+ * The answer is to follow the connection.
  */
 function upgradeButtonOffLevelScale(context, props) {
 	const updatedFeedbacks = []
@@ -963,8 +1016,7 @@ function upgradeButtonOffLevelScale(context, props) {
  * Give a button that predates the meter size its answer: the compact size, which
  * is what every button has been drawn at all along.
  *
- * A fourth script, for the reason the second and third were not lines in the
- * first. The drawing does not wait for this, but the form does.
+ * The drawing does not wait for this, but the form does.
  */
 function upgradeMeterSize(context, props) {
 	const updatedFeedbacks = []

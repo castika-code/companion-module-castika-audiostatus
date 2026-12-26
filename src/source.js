@@ -87,7 +87,11 @@
  *                        one of ours, which is what draws a button as misset:
  *                        { name, channels, muted, volume, reaches, filters,
  *                        reporting }. `reaches` is false only where the source
- *                        is known to miss what the stream sends.
+ *                        is known to miss what the stream sends. `volume` is
+ *                        null until the fader has been read.
+ *   listRead()           whether the machine has said which sources it has since
+ *                        connecting. Until it has, an unknown id is not a misset
+ *                        button.
  *   readings(id)         that source's channels as they stand, or null.
  *   mixMembers()         [{ id, readings }], or null.
  *   getMix()             the mix's own { volume, filters }, in the shape get(id)
@@ -108,6 +112,12 @@
  * and the frames arrive more often than the buttons are painted:
  * `smoothedLoudness`, `fallingPeak` for the post-fader bar and
  * `fallingInputPeak` for the pre-fader one.
+ *
+ * `latchedPost` and `latchedPre` are the highest readings of the last
+ * LATCH_MS. Frames arrive more often than buttons are painted, so a question
+ * asked of the raw reading at paint time misses the frames in between, and a
+ * peak that lasts one frame is exactly what the clip warning and the mark above
+ * the bar exist to catch.
  *
  * mixMembers() RETURNS NULL WHEN NOTHING IS ARRIVING AT ALL AND AN EMPTY ARRAY
  * WHEN THE MACHINE IS RUNNING AND SILENT. The two are drawn differently, as no
@@ -191,6 +201,10 @@ const State = {
 // Full scale is 1.0. Anything at or above this is breaking up.
 const CLIP_LEVEL = 0.99
 
+// How long a reading stays latched. Longer than the gap between two paints, so
+// no frame goes unseen.
+const LATCH_MS = 150
+
 // Below this a fader counts as down rather than merely quiet. It is about
 // -60 dB, far below anything anyone mixes at on purpose.
 const FADER_FLOOR = 0.001
@@ -207,6 +221,8 @@ const SILENCE = 0.0001
 function classify({ connected, channel, muted, volume, clipping }) {
 	if (!connected) return State.NO_CONNECTION
 	if (!channel) return State.NOT_LIVE
+	// Before the silence below, so that a peak with nothing after it stays red as long.
+	if (clipping) return State.CLIPPING
 
 	const arriving = channel.pre > SILENCE
 	const leaving = channel.post > SILENCE
@@ -214,8 +230,7 @@ function classify({ connected, channel, muted, volume, clipping }) {
 	if (!arriving && !leaving) return State.NO_SIGNAL
 	if (!leaving) return muted ? State.MUTED : volume <= FADER_FLOOR ? State.FADER_DOWN : State.NO_SIGNAL
 
-	if (clipping) return State.CLIPPING
 	return State.NORMAL
 }
 
-module.exports = { State, CLIP_LEVEL, classify, Answers, MIX_ID, MIX_NAME }
+module.exports = { State, CLIP_LEVEL, LATCH_MS, classify, Answers, MIX_ID, MIX_NAME }

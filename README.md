@@ -19,10 +19,6 @@ Version 2 renamed the module. A connection made with version 1 does not carry ov
 
 Connection setup, placing a meter on a button and reading one are in `companion/HELP.md`, which Companion shows as the connection's own help. They are not repeated here.
 
-## Building from source
-
-Only a developer needs this. With yarn 4 and Node 22 or later, `./build.sh` runs the build outside the source folder so nothing is left behind in it, and brings back two files: the finished `.tgz`, which is a release asset and is not committed, and an updated `yarn.lock`.
-
 ## Project structure
 
 - `src/source.js`: the contract an audio source answers, with the edge cases that are easy to get wrong.
@@ -38,11 +34,9 @@ Only a developer needs this. With yarn 4 and Node 22 or later, `./build.sh` runs
 - `src/entry.mjs`: what Companion imports, and the one reason it is ES.
 - `companion/manifest.json`: what Companion reads before any of it runs. Its `version` and its `runtime.apiVersion` are both overwritten as the package is built, so the version is raised in `package.json` alone.
 
-A further machine means a new file under `src/sources/` rather than a change to the drawing. It is not free: the connection settings in `src/main.js` name each machine's fields one machine at a time, so a new adapter needs its own fields there too.
-
 ## What the module cannot know
 
-OBS reports a level for every active input and publishes none for the final mix, because it has no master bus to meter. On an OBS connection `PGM-MIX` is therefore an estimate rather than a reading: a root sum of squares over the inputs that feed the track the stream sends. Membership is exact, since the stream's track and each input's routing can both be read, and the values summed are past the fader and the mute. Only the arithmetic approximates, because adding signals that way assumes they are unrelated, and phase can carry a real peak about three decibels either way. Where a request for an OBS input's mute, fader or audio track fails, the module carries on with unmuted, unity gain, and the stream's own track, and nothing on the button says so. A switcher meters its own output, so there the mix is a reading, and the one thing it cannot settle is a channel whose audio follows its video: that needs the video's tally, and where the switcher has said nothing about it the channel is taken to be reaching the mix.
+OBS reports a level for every active input and publishes none for the final mix, because it has no master bus to meter. On an OBS connection `PGM-MIX` is therefore an estimate rather than a reading: a root sum of squares over the inputs that feed the track the stream sends. Membership rests on two reads, the stream's track and each input's routing, and is exact where both answer; the values summed are past the fader and the mute. Only the arithmetic approximates, because adding signals that way assumes they are unrelated, and phase can carry a real peak about three decibels either way. Where a request for an OBS input's mute, fader or audio track fails, the module carries on with unmuted, unity gain, and the stream's own track, and nothing on the button says so. A switcher meters its own output, so there the mix is a reading, and the one thing it cannot settle is a channel whose audio follows its video: that needs the video's tally, and where the switcher has said nothing about it the channel is taken to be reaching the mix.
 
 ## License and problems
 
